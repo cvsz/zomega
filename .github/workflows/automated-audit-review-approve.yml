@@ -1,14 +1,14 @@
-name: Automated Audit + Review + Approve (policedbc)
+name: Automated Audit + Review Comment (policedbc)
 
 on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'PR number to audit'
+        description: "PR number to audit"
         required: true
         type: string
       sha:
-        description: 'Immutable SHA to audit (overrides PR head)'
+        description: "Immutable SHA to audit (overrides PR merge ref)"
         required: false
         type: string
 
@@ -18,86 +18,81 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
 
 jobs:
-  validate-secrets:
-    name: Validate required secrets
+  audit:
+    name: Read-only candidate audit (no reviewer credentials)
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
-      all-present: ${{ steps.check.outputs.all-present }}
+      audit-result: ${{ steps.audit.outputs.result }}
     steps:
-      - name: Check required secrets
-        id: check
+      - name: Validate PR number
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
-          [ -z "${{ secrets.POLIEDBC_PAT }}" ] && { echo "::error::POLIEDBC_PAT secret is not set."; echo "all-present=false" >> $GITHUB_OUTPUT; exit 1; }
-          echo "all-present=true" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
 
-  audit-and-review:
-    name: Audit, Review & Report (policedbc)
-    needs: validate-secrets
-    if: needs.validate-secrets.outputs.all-present == 'true'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout base branch (read-only, no credentials)
+      - name: Checkout candidate source (untrusted, no credentials)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event.inputs.sha || format('refs/pull/{0}/merge', github.event.inputs.pr_number) }}
+          path: candidate
+          ref: ${{ inputs.sha || format('refs/pull/{0}/merge', inputs.pr_number) }}
 
-      - name: Configure git identity (local only, no signing)
-        run: |
-          git config user.name "cvsz"
-          git config user.email "cvsz@seaza.com"
-          git config commit.gpgsign false
-
-      - name: Run repository validation audit (read-only, no secrets)
+      - name: Inspect candidate metadata and workflow YAML without executing candidate code
         id: audit
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
-          echo "=== Running validate_repo.py ==="
-          if ! python3 scripts/validate_repo.py; then
-            echo "AUDIT_RESULT=FAILED" >> $GITHUB_ENV
-            echo "::error::Repository validation failed."
-            exit 1
-          fi
+          set -uo pipefail
+          RESULT=PASSED
 
-          echo "=== Checking for tracked secret-bearing files ==="
-          if git ls-files | grep -E '(^|/)(\\.env$|id_rsa|id_ed25519|.*\\.pem|.*\\.key)$' | grep -v '^\\.env\\.example$'; then
-            echo "AUDIT_RESULT=FAILED" >> $GITHUB_ENV
+          if git -C candidate ls-files | grep -E '(^|/)(\.env$|id_rsa|id_ed25519|.*\.pem|.*\.key)$' | grep -v '^\.env\.example$'; then
             echo "::error::Potential secret-bearing file is tracked."
-            exit 1
+            RESULT=FAILED
           fi
 
-          echo "=== Validating GitHub workflow YAML ==="
-          if ! ruby -e 'require "yaml"; Dir.glob(".github/**/*.{yml,yaml}").each { |f| YAML.load_file(f); puts "ok #{f}" }'; then
-            echo "AUDIT_RESULT=FAILED" >> $GITHUB_ENV
-            echo "::error::Invalid GitHub Actions YAML detected."
-            exit 1
+          if ! ruby -e 'require "yaml"; Dir.glob("candidate/.github/**/*.{yml,yaml}").each { |f| YAML.safe_load_file(f, permitted_classes: [], aliases: false); puts "ok #{f}" }'; then
+            echo "::error::Invalid or unsafe GitHub Actions YAML detected."
+            RESULT=FAILED
           fi
 
-          echo "AUDIT_RESULT=PASSED" >> $GITHUB_ENV
-          echo "=== Audit complete: PASSED ==="
+          echo "result=$RESULT" >> "$GITHUB_OUTPUT"
 
-      - name: Post audit review comment (policedbc)
-        run: |
-          chmod +x .github/scripts/post-review-comment.sh
-          .github/scripts/post-review-comment.sh \
-            "${{ github.event.inputs.pr_number }}" \
-            "${{ env.AUDIT_RESULT }}" \
-            "0" \
-            "${{ github.repository }}"
+  post-review-comment:
+    name: Post audit result using trusted helper (isolated credential job)
+    needs: audit
+    if: always() && needs.audit.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout trusted main-branch helper only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: refs/heads/main
+
+      - name: Post audit result
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.POLIEDBC_PAT }}
-
-      - name: Request changes if audit failed or security issues found
-        if: env.AUDIT_RESULT != 'PASSED'
+          PR_NUMBER: ${{ inputs.pr_number }}
+          AUDIT_RESULT: ${{ needs.audit.outputs.audit-result }}
+          REPO: ${{ github.repository }}
         run: |
-          gh pr review ${{ github.event.inputs.pr_number }} \
-            --request-changes \
-            --body "Audit failed. Fix the errors above before review." \
-            --repo ${{ github.repository }}
-        env:
-          GH_TOKEN: ${{ secrets.POLIEDBC_PAT }}
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$AUDIT_RESULT" == "PASSED" || "$AUDIT_RESULT" == "FAILED" ]]
+          bash .github/scripts/post-review-comment.sh "$PR_NUMBER" "$AUDIT_RESULT" "0" "$REPO"
